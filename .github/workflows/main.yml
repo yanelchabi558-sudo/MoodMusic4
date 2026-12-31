@@ -1,3 +1,4 @@
+
 name: Build MoodMusic APK
 
 on:
@@ -10,15 +11,10 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: moodmusic-apk-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Extraire, verifier et compiler MoodMusic
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
 
     steps:
       - name: Recuperer le depot
@@ -29,155 +25,109 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-        # Pas de cache Gradle ici : il peut faire echouer setup-java
-        # si aucun fichier Gradle n'existe encore au moment de l'installation.
 
       - name: Verifier Java
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          java -version
-          javac -version
+        run: java -version
 
       - name: Installer Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Installer Android SDK
+      - name: Configurer Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
 
-      - name: Diagnostiquer et extraire le projet si necessaire
+      - name: Installer les composants Android
         shell: bash
         run: |
-          set -Eeuo pipefail
-          echo '=== Fichiers presents dans le depot ==='
-          ls -la
+          set -e
+          sdkmanager --version
+          yes | sdkmanager --licenses || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
-          if [[ ! -f package.json ]]; then
-            ZIP=''
-            for candidate in MoodMusic-1.zip MoodMusic.zip; do
-              if [[ -f "$candidate" ]]; then
-                ZIP="$candidate"
+      - name: Extraire le projet
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ]; then
+            ZIP=""
+            for f in MoodMusic-1.zip MoodMusic.zip; do
+              if [ -f "$f" ]; then
+                ZIP="$f"
                 break
               fi
             done
 
-            if [[ -z "$ZIP" ]]; then
-              while IFS= read -r -d '' candidate; do
-                ZIP="$candidate"
-                break
-              done < <(find . -maxdepth 1 -type f -iname '*.zip' -print0)
+            if [ -z "$ZIP" ]; then
+              ZIP="$(find . -maxdepth 1 -name '*.zip' -print -quit)"
             fi
 
-            if [[ -z "$ZIP" ]]; then
-              echo 'ERREUR: package.json absent et aucun ZIP trouve a la racine.'
-              echo 'Ajoute MoodMusic-1.zip ou MoodMusic.zip a la racine du depot.'
+            if [ -z "$ZIP" ]; then
+              echo "ERREUR : ZIP introuvable"
+              ls -la
               exit 1
             fi
 
-            echo "Archive detectee: $ZIP"
-            file "$ZIP" || true
             unzip -t "$ZIP"
-            mkdir -p _moodmusic_extracted
-            unzip -oq "$ZIP" -d _moodmusic_extracted
+            mkdir -p extraction
+            unzip -oq "$ZIP" -d extraction
 
-            PACKAGE_FILE="$(find _moodmusic_extracted -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
-            if [[ -z "$PACKAGE_FILE" ]]; then
-              echo 'ERREUR: aucun package.json trouve dans le ZIP.'
-              echo 'Contenu extrait (premiers fichiers):'
-              find _moodmusic_extracted -maxdepth 5 -type f -print | head -200
+            P="$(find extraction -name package.json -not -path '*/node_modules/*' -print -quit)"
+            if [ -z "$P" ]; then
+              echo "ERREUR : package.json absent du ZIP"
               exit 1
             fi
 
-            PROJECT_ROOT="${PACKAGE_FILE%/package.json}"
-            echo "Projet detecte dans: $PROJECT_ROOT"
-            while IFS= read -r -d '' item; do
-              cp -a "$item" .
-            done < <(find "$PROJECT_ROOT" -mindepth 1 -maxdepth 1 ! -name '.github' -print0)
+            ROOT="${P%/package.json}"
+            cp -an "$ROOT"/. .
           fi
 
-          echo '=== Verification de package.json ==='
           test -s package.json
-          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('package.json valide')"
-
-          echo '=== Verification de Capacitor ==='
-          test -s capacitor.config.json || {
-            echo 'ERREUR: capacitor.config.json introuvable. Le ZIP doit contenir un projet web configure avec Capacitor.'
+          test -f capacitor.config.json || {
+            echo "ERREUR : capacitor.config.json absent"
             exit 1
           }
-          cat capacitor.config.json
 
-      - name: Installer les dependances npm
-        shell: bash
+      - name: Installer les dependances
         run: |
-          set -Eeuo pipefail
-          if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
+          set -e
+          if [ -f package-lock.json ]; then
             npm ci --no-audit --no-fund
-          elif [[ -f yarn.lock ]]; then
-            corepack enable
-            yarn install
           else
             npm install --no-audit --no-fund
           fi
 
-      - name: Construire et verifier les fichiers web
-        shell: bash
+      - name: Construire le projet web
         run: |
-          set -Eeuo pipefail
-          npm run build --if-present
-          WEB_DIR="$(node -e "const c=require('./capacitor.config.json'); console.log(c.webDir || 'www')")"
-          echo "Dossier web configure: $WEB_DIR"
-          if [[ ! -s "$WEB_DIR/index.html" ]]; then
-            echo "ERREUR: $WEB_DIR/index.html introuvable."
-            echo 'Verifie le script build et webDir dans capacitor.config.json.'
-            find . -maxdepth 4 -type f \( -name index.html -o -name package.json -o -name 'capacitor.config.*' \) -not -path './node_modules/*' -print
+          set -e
+          npm run build
+          WEB_DIR="$(node -p "require('./capacitor.config.json').webDir || 'www'")"
+          test -f "$WEB_DIR/index.html" || {
+            echo "ERREUR : index.html absent de $WEB_DIR"
             exit 1
-          fi
-
-      - name: Verifier les dependances Capacitor
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          node <<'NODE'
-          const p = require('./package.json');
-          const d = { ...(p.dependencies || {}), ...(p.devDependencies || {}) };
-          const required = ['@capacitor/core', '@capacitor/cli', '@capacitor/android'];
-          for (const name of required) {
-            console.log(`${name}: ${d[name] || 'ABSENT'}`);
           }
-          const missing = required.filter(name => !d[name]);
-          if (missing.length) {
-            console.error('Dependances manquantes: ' + missing.join(', '));
-            process.exit(1);
-          }
-          NODE
 
-      - name: Ajouter et synchroniser Android
-        shell: bash
+      - name: Verifier Capacitor
         run: |
-          set -Eeuo pipefail
-          if [[ ! -d android ]]; then
+          npm ls @capacitor/core @capacitor/cli @capacitor/android
+
+      - name: Synchroniser Android
+        run: |
+          set -e
+          if [ ! -d android ]; then
             npx cap add android
           fi
           npx cap sync android
-          test -f android/gradlew || {
-            echo 'ERREUR: android/gradlew introuvable apres la synchronisation.'
-            exit 1
-          }
 
-      - name: Compiler l APK debug
-        shell: bash
+      - name: Compiler l APK
         run: |
-          set -Eeuo pipefail
+          set -e
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon
           test -s app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publier l APK
