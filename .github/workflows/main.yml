@@ -1,0 +1,83 @@
+name: Build MoodMusic APK
+on:
+  push:
+    branches: [main, principal]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Find and extract MoodMusic ZIP if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ] || [ ! -f capacitor.config.json ] || [ ! -f www/index.html ]; then
+            ZIP=""
+            for f in MoodMusic-LocalAudio-GitHub.zip MoodMusic-1.zip MoodMusic.zip; do
+              if [ -f "$f" ]; then ZIP="$f"; break; fi
+            done
+            if [ -z "$ZIP" ]; then
+              echo "ERROR: No project files at repository root and no recognized ZIP found."
+              ls -la
+              exit 1
+            fi
+            echo "Testing archive: $ZIP"
+            unzip -t "$ZIP"
+            mkdir -p extracted
+            unzip -o "$ZIP" -d extracted
+            ROOT="$(find extracted -type f -name package.json -print -quit)"
+            if [ -z "$ROOT" ]; then echo "ERROR: package.json missing in ZIP"; find extracted -maxdepth 4 -type f; exit 1; fi
+            ROOT="${ROOT%/package.json}"
+            cp -a "$ROOT"/. .
+          fi
+          echo "Project files:"; ls -la
+          test -f package.json
+          test -f capacitor.config.json
+          test -f www/index.html
+
+      - name: Install dependencies and build web app
+        run: |
+          npm install
+          npm run build
+
+      - name: Add Android platform and sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoodMusic-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
