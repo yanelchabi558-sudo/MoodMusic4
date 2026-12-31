@@ -1,4 +1,3 @@
-
 name: Build MoodMusic APK
 
 on:
@@ -15,6 +14,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Recuperer le depot
@@ -34,16 +37,44 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Configurer Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verifier Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+
+          if [ ! -d "$ANDROID_HOME" ]; then
+            echo "ERREUR : SDK Android introuvable a $ANDROID_HOME"
+            echo "Recherche des installations disponibles..."
+            ls -la /usr/local/lib/android/ || true
+            ls -la /opt/android-sdk/ || true
+            exit 1
+          fi
+
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERREUR : sdkmanager introuvable."
+            find "$ANDROID_HOME" -maxdepth 5 -type f \
+              -name sdkmanager -print || true
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "SDK Android detecte."
+          "$SDKMANAGER" --version
 
       - name: Installer les composants Android
         shell: bash
         run: |
-          set -e
-          sdkmanager --version
-          yes | sdkmanager --licenses || true
-          sdkmanager \
+          set -euo pipefail
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
@@ -52,8 +83,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           if [ ! -f package.json ]; then
             ZIP=""
+
             for f in MoodMusic-1.zip MoodMusic.zip; do
               if [ -f "$f" ]; then
                 ZIP="$f"
@@ -62,22 +95,30 @@ jobs:
             done
 
             if [ -z "$ZIP" ]; then
-              ZIP="$(find . -maxdepth 1 -name '*.zip' -print -quit)"
+              ZIP="$(find . -maxdepth 1 -type f \
+                -name '*.zip' -print -quit)"
             fi
 
             if [ -z "$ZIP" ]; then
-              echo "ERREUR : ZIP introuvable"
+              echo "ERREUR : aucun ZIP du projet trouve."
               ls -la
               exit 1
             fi
 
+            echo "Archive trouvee : $ZIP"
             unzip -t "$ZIP"
+
             mkdir -p extraction
             unzip -oq "$ZIP" -d extraction
 
-            P="$(find extraction -name package.json -not -path '*/node_modules/*' -print -quit)"
+            P="$(find extraction -type f \
+              -name package.json \
+              -not -path '*/node_modules/*' \
+              -print -quit)"
+
             if [ -z "$P" ]; then
-              echo "ERREUR : package.json absent du ZIP"
+              echo "ERREUR : package.json absent de l'archive."
+              find extraction -maxdepth 3 -type f | head -100
               exit 1
             fi
 
@@ -85,15 +126,25 @@ jobs:
             cp -an "$ROOT"/. .
           fi
 
-          test -s package.json
-          test -f capacitor.config.json || {
-            echo "ERREUR : capacitor.config.json absent"
+          if [ ! -s package.json ]; then
+            echo "ERREUR : package.json absent ou vide."
             exit 1
-          }
+          fi
+
+          if [ ! -f capacitor.config.json ]; then
+            echo "ERREUR : capacitor.config.json absent."
+            ls -la
+            exit 1
+          fi
+
+          echo "Fichiers principaux detectes."
+          ls -la
 
       - name: Installer les dependances
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
           if [ -f package-lock.json ]; then
             npm ci --no-audit --no-fund
           else
@@ -101,33 +152,44 @@ jobs:
           fi
 
       - name: Construire le projet web
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
           npm run build
-          WEB_DIR="$(node -p "require('./capacitor.config.json').webDir || 'www'")"
-          test -f "$WEB_DIR/index.html" || {
+
+          WEB_DIR="$(node -p \
+            "require('./capacitor.config.json').webDir || 'www'")"
+
+          if [ ! -f "$WEB_DIR/index.html" ]; then
             echo "ERREUR : index.html absent de $WEB_DIR"
             exit 1
-          }
+          fi
 
       - name: Verifier Capacitor
         run: |
           npm ls @capacitor/core @capacitor/cli @capacitor/android
 
       - name: Synchroniser Android
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
           if [ ! -d android ]; then
             npx cap add android
           fi
+
           npx cap sync android
 
       - name: Compiler l APK
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
           test -s app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publier l APK
